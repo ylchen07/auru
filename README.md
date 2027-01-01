@@ -7,15 +7,16 @@ Compiles from source in **<100 ms** with zero Rust, zero Cargo, zero LLVM, and z
 ## Features
 
 - **`paru`-style CLI**:
-  - `auru` — full system + AUR upgrade (`-Syu`)
-  - `auru <term...>` — search AUR and interactively pick packages by number
+  - `auru` — full system + AUR (+ `-git` VCS) upgrade (`-Syu`)
+  - `auru <term...>` — combined official repo + AUR search with numbered interactive install
   - `auru -Ss <term...>` — search official repos + AUR (`--aur`/`-a`, `--repo`, `--json`)
   - `auru -Si <pkg...>` — show package info from repos or AUR (`--json`)
-  - `auru -S <pkg...>` — install repo + AUR packages with recursive AUR dependency resolution, cycle-safe topological build order, and PKGBUILD diff/review before `makepkg -si`
-  - `auru -Syu` / `auru -Sua` / `auru -Qua` — system + AUR upgrades and update checks using built-in Arch `vercmp`
+  - `auru -S <pkg...>` — install repo + AUR packages with recursive AUR dependency resolution, cycle-safe topological build order, PKGBUILD diff/review, `--asdeps`/`--asexplicit`/`--ignore`/`--overwrite`, and optional `--removemake` (`makepkg -sri`)
+  - `auru -Syu` / `auru -Sua` / `auru -Qua` — system + AUR upgrades and update checks using built-in Arch `vercmp` + SQLite `-git` VCS tracking (`--devel`/`--nodevel`, `--gendb`)
   - `auru -G <pkg...>` — clone AUR PKGBUILD repo(s) into the current directory
   - `auru -Sc` / `auru -Scc` — clean pacman & `auru` clone cache
   - Full `pacman` passthrough for `-R`, `-Q`, `-U`, `-F`, `-D`, `-T` (auto-`sudo` / `doas` when needed)
+- **ANSI Color Output**: `--color auto|always|never` (respects `NO_COLOR` and TTY detection).
 - **TOML configuration**: `~/.config/auru/config.toml` (`auru config` prints a starter template).
 - **Shell completion & LLM skill**: `auru completion zsh|bash` and `auru --skill`.
 
@@ -30,7 +31,7 @@ Download a prebuilt Linux binary from [GitHub Releases](https://github.com/ylche
 
 ```sh
 # Example for Arch Linux x86-64:
-curl -fsSL https://github.com/ylchen07/auru/releases/latest/download/auru-0.1.0-linux-x64 -o ~/.local/bin/auru
+curl -fsSL https://github.com/ylchen07/auru/releases/latest/download/auru-0.2.0-linux-x64 -o ~/.local/bin/auru
 chmod +x ~/.local/bin/auru
 ```
 

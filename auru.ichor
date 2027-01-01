@@ -14,12 +14,13 @@ use std.net
 use std.url
 use std.os
 use std.fs
+use std.sqlite
 use std.sys
 use std.str
 use std.bytes
 
 // ===========================================================================
-// 1. String, Path, Shell, JSON Utilities & Arch `vercmp`
+// 1. String, Path, Shell, ANSI Color, JSON Utilities & Arch `vercmp`
 // ===========================================================================
 
 fn stderr_ln(msg: str) with sys.Exec {
@@ -28,6 +29,46 @@ fn stderr_ln(msg: str) with sys.Exec {
 
 fn stdout_ln(msg: str) with sys.Exec {
     let _ = os.write_fd_str(1, str.concat(msg, "\n"))
+}
+
+fn ansi_wrap(use_color: i64, code: str, text: str) -> str {
+    if use_color == 0 || str.len(text) == 0 { return text }
+    var sb = StringBuilder.with_capacity(str.len(text) + str.len(code) + 12)
+    sb.push_byte(27)
+    sb.push_byte(91) // '['
+    sb.push_str(code)
+    sb.push_byte(109) // 'm'
+    sb.push_str(text)
+    sb.push_byte(27)
+    sb.push_str("[0m")
+    sb.finish()
+}
+
+fn c_bold(u: i64, s: str) -> str { ansi_wrap(u, "1", s) }
+fn c_blue(u: i64, s: str) -> str { ansi_wrap(u, "1;34", s) }
+fn c_magenta(u: i64, s: str) -> str { ansi_wrap(u, "1;35", s) }
+fn c_green(u: i64, s: str) -> str { ansi_wrap(u, "1;32", s) }
+fn c_yellow(u: i64, s: str) -> str { ansi_wrap(u, "33", s) }
+fn c_cyan(u: i64, s: str) -> str { ansi_wrap(u, "1;36", s) }
+fn c_red(u: i64, s: str) -> str { ansi_wrap(u, "1;31", s) }
+
+fn resolve_use_color(mode: str) -> i64 with fs.Read {
+    let m = to_lower_ascii(trim_ws(mode))
+    if str.eq(m, "always") == 1 || str.eq(m, "1") == 1 || str.eq(m, "true") == 1 { return 1 }
+    if str.eq(m, "never") == 1 || str.eq(m, "0") == 1 || str.eq(m, "false") == 1 { return 0 }
+    if str.len(os.getenv("NO_COLOR")) > 0 { return 0 }
+    if os.isatty(1) == 1 { 1 } else { 0 }
+}
+
+fn ends_with(s: str, suffix: str) -> i64 {
+    let sn = str.len(s)
+    let xn = str.len(suffix)
+    if xn > sn { return 0 }
+    if str.eq(str.slice(s, sn - xn, sn), suffix) == 1 { 1 } else { 0 }
+}
+
+fn is_vcs_pkg(name: str) -> i64 {
+    if ends_with(name, "-git") == 1 { 1 } else { 0 }
 }
 
 fn to_lower_ascii(s: str) -> str {
@@ -587,28 +628,36 @@ fn json_get_str_array_joined(s: str, obj_start: i64, obj_end: i64, key: str) -> 
 struct AuruConfig {
     aur_url: str,
     clone_dir: str,
+    vcs_db: str,
     sudo_bin: str,
     pacman_bin: str,
     makepkg_bin: str,
     pager: str,
     makepkg_flags: str,
+    color: str,
     skip_review: i64,
     bottom_up: i64,
-    clean_after: i64
+    clean_after: i64,
+    remove_make: i64,
+    devel: i64
 }
 
 fn default_config(home: str) -> AuruConfig {
     AuruConfig {
         aur_url: "https://aur.archlinux.org",
         clone_dir: str.concat(home, "/.cache/auru/clone"),
+        vcs_db: str.concat(home, "/.cache/auru/vcs.db"),
         sudo_bin: "sudo",
         pacman_bin: "pacman",
         makepkg_bin: "makepkg",
         pager: "",
         makepkg_flags: "",
+        color: "auto",
         skip_review: 0,
         bottom_up: 1,
-        clean_after: 0
+        clean_after: 0,
+        remove_make: 0,
+        devel: 1
     }
 }
 
@@ -632,14 +681,18 @@ fn parse_toml_config(toml_text: str, home: str) -> AuruConfig {
 
         if str.eq(key, "aur_url") == 1 && str.len(val) > 0 { cfg.aur_url = val }
         else if str.eq(key, "clone_dir") == 1 && str.len(val) > 0 { cfg.clone_dir = expand_tilde(val, home) }
+        else if str.eq(key, "vcs_db") == 1 && str.len(val) > 0 { cfg.vcs_db = expand_tilde(val, home) }
         else if str.eq(key, "sudo_bin") == 1 || str.eq(key, "sudo") == 1 { cfg.sudo_bin = val }
         else if str.eq(key, "pacman_bin") == 1 && str.len(val) > 0 { cfg.pacman_bin = val }
         else if str.eq(key, "makepkg_bin") == 1 && str.len(val) > 0 { cfg.makepkg_bin = val }
         else if str.eq(key, "pager") == 1 { cfg.pager = val }
         else if str.eq(key, "makepkg_flags") == 1 { cfg.makepkg_flags = val }
+        else if str.eq(key, "color") == 1 && str.len(val) > 0 { cfg.color = to_lower_ascii(val) }
         else if str.eq(key, "skip_review") == 1 { cfg.skip_review = parse_bool(val, cfg.skip_review) }
         else if str.eq(key, "bottom_up") == 1 { cfg.bottom_up = parse_bool(val, cfg.bottom_up) }
         else if str.eq(key, "clean_after") == 1 { cfg.clean_after = parse_bool(val, cfg.clean_after) }
+        else if str.eq(key, "remove_make") == 1 { cfg.remove_make = parse_bool(val, cfg.remove_make) }
+        else if str.eq(key, "devel") == 1 { cfg.devel = parse_bool(val, cfg.devel) }
     }
     cfg
 }
@@ -654,6 +707,8 @@ fn apply_env_overrides(cfg: AuruConfig, home: str) -> AuruConfig with fs.Read {
     }
     let env_clone = trim_ws(os.getenv("AURU_CLONE_DIR"))
     if str.len(env_clone) > 0 { out.clone_dir = expand_tilde(env_clone, home) }
+    let env_vcs = trim_ws(os.getenv("AURU_VCS_DB"))
+    if str.len(env_vcs) > 0 { out.vcs_db = expand_tilde(env_vcs, home) }
     let env_pac = trim_ws(os.getenv("AURU_PACMAN"))
     if str.len(env_pac) > 0 { out.pacman_bin = env_pac }
     let env_mp = trim_ws(os.getenv("AURU_MAKEPKG"))
@@ -895,6 +950,281 @@ fn pacman_all_installed_names(cfg: AuruConfig) -> StrVec with sys.Exec {
     names
 }
 
+struct RepoPkgList {
+    repos: StrVec,
+    names: StrVec,
+    versions: StrVec,
+    descs: StrVec,
+    installed: Vec[i64]
+}
+
+fn new_repo_pkg_list() -> RepoPkgList {
+    RepoPkgList {
+        repos: StrVec.with_capacity(16),
+        names: StrVec.with_capacity(16),
+        versions: StrVec.with_capacity(16),
+        descs: StrVec.with_capacity(16),
+        installed: Vec.with_capacity(16)
+    }
+}
+
+/// Parse standard `pacman -Ss` output (`repo/name version [installed]` + indented description line).
+fn parse_pacman_ss_output(raw: str) -> RepoPkgList {
+    let out = new_repo_pkg_list()
+    let n = str.len(raw)
+    var pos: i64 = 0
+    while pos < n {
+        let eol = line_end(raw, pos)
+        let line = str.slice(raw, pos, eol)
+        pos = eol + 1
+        if str.len(line) == 0 { continue }
+        let first = str.byte_at(line, 0) & 255
+        if first == 32 || first == 9 {
+            // Description line belongs to the most recently added repo entry
+            if out.descs.len() > 0 {
+                let last = out.descs.len() - 1
+                let d = trim_ws(line)
+                if str.len(out.descs.get(last)) == 0 {
+                    out.descs.set(last, d)
+                }
+            }
+            continue
+        }
+        let slash = find_byte(line, 0, 47)
+        if slash <= 0 { continue }
+        let sp1 = find_byte(line, slash + 1, 32)
+        if sp1 <= slash + 1 { continue }
+        let repo = str.slice(line, 0, slash)
+        let name = str.slice(line, slash + 1, sp1)
+        let rest = trim_ws(str.slice(line, sp1 + 1, str.len(line)))
+        let sp2 = find_byte(rest, 0, 32)
+        let ver = if sp2 > 0 { str.slice(rest, 0, sp2) } else { rest }
+        let inst = if str.contains(rest, "[installed") == 1 { 1 } else { 0 }
+        out.repos.push(repo)
+        out.names.push(name)
+        out.versions.push(ver)
+        out.descs.push("")
+        out.installed.push(inst)
+    }
+    out
+}
+
+fn pacman_search_repos(cfg: AuruConfig, terms: StrVec) -> RepoPkgList with sys.Exec {
+    var pargs = StrVec.with_capacity(terms.len() + 3)
+    pargs.push("--color=never")
+    pargs.push("-Ss")
+    var i: i64 = 0
+    while i < terms.len() { pargs.push(terms.get(i)); i += 1 }
+    let res = os.exec_capture(build_pacman_cmd(cfg, pargs, 0), "")
+    if res.len() < 2 || str.eq(res.get(0), "0") == 0 {
+        return new_repo_pkg_list()
+    }
+    parse_pacman_ss_output(res.get(1))
+}
+
+// ===========================================================================
+// 5b. SQLite VCS (`-git`) Commit Tracking (`~/.cache/auru/vcs.db`)
+// ===========================================================================
+
+fn parent_dir(path: str) -> str {
+    let sl = rfind_byte(path, 47)
+    if sl <= 0 { return "." }
+    str.slice(path, 0, sl)
+}
+
+fn init_vcs_db(db: SqliteDb) -> i64 with fs.Read, fs.Write {
+    let _ = db.busy_timeout(3000)
+    let _ = db.enable_wal()
+    db.exec("CREATE TABLE IF NOT EXISTS vcs_sources (pkg_name TEXT NOT NULL, repo_url TEXT NOT NULL, branch TEXT NOT NULL DEFAULT '', commit_sha TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(pkg_name, repo_url));")
+}
+
+fn open_vcs_db(cfg: AuruConfig) -> SqliteDb with fs.Read, fs.Write {
+    ensure_dir_chain(parent_dir(cfg.vcs_db))
+    let db = sqlite.connect(cfg.vcs_db)
+    if db.is_open() == 1 {
+        let _ = init_vcs_db(db)
+    }
+    db
+}
+
+fn vcs_upsert(db: SqliteDb, pkg_name: str, repo_url: str, branch: str, sha: str, now_sec: i64) with fs.Read, fs.Write {
+    let st = db.prepare("INSERT OR REPLACE INTO vcs_sources (pkg_name, repo_url, branch, commit_sha, updated_at) VALUES (?1, ?2, ?3, ?4, ?5);")
+    if st.is_valid() == 0 { return }
+    let _ = st.bind_str(1, pkg_name)
+    let _ = st.bind_str(2, repo_url)
+    let _ = st.bind_str(3, branch)
+    let _ = st.bind_str(4, sha)
+    let _ = st.bind_i64(5, now_sec)
+    let _ = st.step()
+    let _ = st.finalize()
+}
+
+/// Extract floating `git+http(s)://...` URLs and optional `#branch=...` from `.SRCINFO` or `PKGBUILD`.
+/// Skips `#commit=` and `#tag=` pinned sources.
+fn extract_git_urls_from_text(text: str, urls_out: StrVec, branches_out: StrVec) {
+    let n = str.len(text)
+    var pos: i64 = 0
+    while pos < n {
+        let eol = line_end(text, pos)
+        let line = trim_ws(str.slice(text, pos, eol))
+        pos = eol + 1
+        if str.contains(line, "git+http") == 0 { continue }
+
+        // Locate "git+http" inside the line
+        let ln = str.len(line)
+        var gp: i64 = -1
+        var k: i64 = 0
+        while k + 8 <= ln {
+            if str.eq(str.slice(line, k, k + 8), "git+http") == 1 {
+                gp = k
+                break
+            }
+            k += 1
+        }
+        if gp < 0 { continue }
+        var end = gp + 4
+        while end < ln {
+            let b = str.byte_at(line, end) & 255
+            if b == 32 || b == 9 || b == 34 || b == 39 || b == 41 { break }
+            end += 1
+        }
+        let raw_url = str.slice(line, gp + 4, end)
+        let hash = find_byte(raw_url, 0, 35)
+        var clean_url = raw_url
+        var branch = ""
+        var skip: i64 = 0
+        if hash >= 0 {
+            clean_url = str.slice(raw_url, 0, hash)
+            let frag = str.slice(raw_url, hash + 1, str.len(raw_url))
+            if starts_with(frag, "branch=") == 1 {
+                branch = str.slice(frag, 7, str.len(frag))
+            } else if starts_with(frag, "commit=") == 1 || starts_with(frag, "tag=") == 1 {
+                skip = 1
+            }
+        }
+        if skip == 0 && str.len(clean_url) > 8 && strvec_contains(urls_out, clean_url) == 0 {
+            urls_out.push(clean_url)
+            branches_out.push(branch)
+        }
+    }
+}
+
+fn git_ls_remote_sha(repo_url: str, branch: str) -> str with sys.Exec {
+    let ref_name = if str.len(branch) > 0 { str.concat("refs/heads/", branch) } else { "HEAD" }
+    let cmd = str.concat("git ls-remote ", str.concat(shell_quote(repo_url), str.concat(" ", shell_quote(ref_name))))
+    let res = os.exec_capture(cmd, "")
+    if res.len() < 2 || str.eq(res.get(0), "0") == 0 { return "" }
+    let line = trim_ws(res.get(1))
+    let tab = find_byte(line, 0, 9)
+    let sha = if tab > 0 { trim_ws(str.slice(line, 0, tab)) } else {
+        let sp = find_byte(line, 0, 32)
+        if sp > 0 { trim_ws(str.slice(line, 0, sp)) } else { line }
+    }
+    if str.len(sha) >= 12 { sha } else { "" }
+}
+
+fn record_vcs_for_dir(db: SqliteDb, pkg_name: str, dir: str) -> i64 with fs.Read, fs.Write, sys.Exec {
+    let srcinfo = str.concat(dir, "/.SRCINFO")
+    let pkgbuild = str.concat(dir, "/PKGBUILD")
+    var content = ""
+    if os.stat_kind(srcinfo) == 1 {
+        content = fs.read_text(srcinfo)
+    } else if os.stat_kind(pkgbuild) == 1 {
+        content = fs.read_text(pkgbuild)
+    }
+    if str.len(content) == 0 { return 0 }
+
+    var urls = StrVec.with_capacity(4)
+    var branches = StrVec.with_capacity(4)
+    extract_git_urls_from_text(content, urls, branches)
+    if urls.len() == 0 { return 0 }
+
+    let now_sec = os.epoch_ms() / 1000
+    var recorded: i64 = 0
+    var i: i64 = 0
+    while i < urls.len() {
+        let u = urls.get(i)
+        let br = branches.get(i)
+        let sha = git_ls_remote_sha(u, br)
+        if str.len(sha) > 0 {
+            vcs_upsert(db, pkg_name, u, br, sha, now_sec)
+            recorded += 1
+        }
+        i += 1
+    }
+    recorded
+}
+
+fn vcs_pkg_has_update(db: SqliteDb, pkg_name: str) -> i64 with fs.Read, fs.Write, sys.Exec {
+    let st = db.prepare("SELECT repo_url, branch, commit_sha FROM vcs_sources WHERE pkg_name = ?1;")
+    if st.is_valid() == 0 { return 0 }
+    let _ = st.bind_str(1, pkg_name)
+    var urls = StrVec.with_capacity(4)
+    var branches = StrVec.with_capacity(4)
+    var shas = StrVec.with_capacity(4)
+    while st.step() == 100 {
+        urls.push(st.col_str(0))
+        branches.push(st.col_str(1))
+        shas.push(st.col_str(2))
+    }
+    let _ = st.finalize()
+    var i: i64 = 0
+    while i < urls.len() {
+        let latest = git_ls_remote_sha(urls.get(i), branches.get(i))
+        if str.len(latest) > 0 && str.eq(latest, shas.get(i)) == 0 {
+            return 1
+        }
+        i += 1
+    }
+    0
+}
+
+struct InstallOpts {
+    noconfirm: i64,
+    needed: i64,
+    skip_review: i64,
+    dry_run: i64,
+    asdeps: i64,
+    asexplicit: i64,
+    remove_make: i64,
+    ignore_pkgs: StrVec,
+    overwrites: StrVec,
+    use_color: i64
+}
+
+fn append_common_pacman_opts(pargs: StrVec, opts: InstallOpts) {
+    if opts.noconfirm == 1 { pargs.push("--noconfirm") }
+    if opts.needed == 1 { pargs.push("--needed") }
+    if opts.asdeps == 1 { pargs.push("--asdeps") }
+    if opts.asexplicit == 1 { pargs.push("--asexplicit") }
+    var i: i64 = 0
+    while i < opts.ignore_pkgs.len() {
+        pargs.push("--ignore")
+        pargs.push(opts.ignore_pkgs.get(i))
+        i += 1
+    }
+    i = 0
+    while i < opts.overwrites.len() {
+        pargs.push("--overwrite")
+        pargs.push(opts.overwrites.get(i))
+        i += 1
+    }
+}
+
+fn install_repo_targets(cfg: AuruConfig, repo_pkgs: StrVec, opts: InstallOpts) -> i64 with sys.Exec {
+    if repo_pkgs.len() == 0 { return 0 }
+    var pargs = StrVec.with_capacity(repo_pkgs.len() + 8)
+    pargs.push("-S")
+    append_common_pacman_opts(pargs, opts)
+    var ri: i64 = 0
+    while ri < repo_pkgs.len() { pargs.push(repo_pkgs.get(ri)); ri += 1 }
+    if opts.dry_run == 1 {
+        stdout_ln(str.concat("DRY-RUN: ", build_pacman_cmd(cfg, pargs, 1)))
+        return 0
+    }
+    run_interactive(build_pacman_cmd(cfg, pargs, 1))
+}
+
 // ===========================================================================
 // 6. Recursive AUR Dependency Resolution, Clone, PKGBUILD Review & Build
 // ===========================================================================
@@ -1128,40 +1458,41 @@ fn review_pkgbuild(cfg: AuruConfig, dir: str, status: str, pkgbase: str) -> i64 
 fn install_aur_targets(
     cfg: AuruConfig,
     targets: StrVec,
-    noconfirm: i64,
-    needed: i64,
-    skip_review: i64,
-    dry_run: i64
+    opts: InstallOpts
 ) -> i64 with fs.Read, fs.Write, net.Connect, sys.Exec {
     if targets.len() == 0 { return 0 }
-    stdout_ln(":: Resolving AUR dependencies...")
+    let u = opts.use_color
+    stdout_ln(str.concat(c_blue(u, "::"), c_bold(u, " Resolving AUR dependencies...")))
     let plan = resolve_aur_build_plan(cfg, targets)
     if plan.ok == 0 { return 1 }
     if plan.bases.len() == 0 { return 0 }
 
-    stdout_ln(str.concat(":: AUR build order (", str.concat(str.from_i64(plan.bases.len()), " packages):")))
+    stdout_ln(str.concat(c_blue(u, "::"), c_bold(u, str.concat(" AUR build order (", str.concat(str.from_i64(plan.bases.len()), " packages):")))))
     var i: i64 = 0
     while i < plan.bases.len() {
-        let tag = if plan.is_dep[i] == 1 { " [dep]" } else { "" }
-        stdout_ln(str.concat("   ", str.concat(str.from_i64(i + 1), str.concat(". ", str.concat(plan.names.get(i), str.concat(" ", str.concat(plan.versions.get(i), tag)))))))
+        let tag = if plan.is_dep[i] == 1 { str.concat(" ", c_yellow(u, "[dep]")) } else { "" }
+        stdout_ln(str.concat("   ", str.concat(c_cyan(u, str.concat(str.from_i64(i + 1), ".")), str.concat(" ", str.concat(c_bold(u, plan.names.get(i)), str.concat(" ", str.concat(c_green(u, plan.versions.get(i)), tag)))))))
         i += 1
     }
 
-    if dry_run == 1 {
-        stdout_ln(":: --dry-run set; stopping before clone/build.")
+    if opts.dry_run == 1 {
+        stdout_ln(str.concat(c_blue(u, "::"), " --dry-run set; stopping before clone/build."))
         return 0
     }
+
+    let eff_rm = if opts.remove_make == 1 || (opts.remove_make == 0 && cfg.remove_make == 1) { 1 } else { 0 }
 
     i = 0
     while i < plan.bases.len() {
         let base = plan.bases.get(i)
+        let nm = plan.names.get(i)
         let dir = str.concat(cfg.clone_dir, str.concat("/", base))
         let st = clone_or_update_pkgbase(cfg, base, cfg.clone_dir)
         if str.eq(st, "ERR") == 1 {
             stderr_ln(str.concat("auru: failed to fetch AUR repo for ", base))
             return 1
         }
-        if skip_review == 0 && cfg.skip_review == 0 && noconfirm == 0 {
+        if opts.skip_review == 0 && cfg.skip_review == 0 && opts.noconfirm == 0 {
             if review_pkgbuild(cfg, dir, st, base) == 0 {
                 stderr_ln(str.concat("auru: aborted build for ", base))
                 return 1
@@ -1173,10 +1504,18 @@ fn install_aur_targets(
         mp.push_str(shell_quote(dir))
         mp.push_str(" && ")
         mp.push_str(shell_quote(cfg.makepkg_bin))
-        mp.push_str(" -si")
-        if noconfirm == 1 { mp.push_str(" --noconfirm") }
-        if needed == 1 { mp.push_str(" --needed") }
-        if plan.is_dep[i] == 1 { mp.push_str(" --asdeps") }
+        if eff_rm == 1 {
+            mp.push_str(" -sri")
+        } else {
+            mp.push_str(" -si")
+        }
+        if opts.noconfirm == 1 { mp.push_str(" --noconfirm") }
+        if opts.needed == 1 { mp.push_str(" --needed") }
+        if plan.is_dep[i] == 1 || opts.asdeps == 1 {
+            mp.push_str(" --asdeps")
+        } else if opts.asexplicit == 1 {
+            mp.push_str(" --asexplicit")
+        }
         if cfg.clean_after == 1 { mp.push_str(" -c") }
         if str.len(cfg.makepkg_flags) > 0 {
             mp.push_str(" ")
@@ -1187,8 +1526,64 @@ fn install_aur_targets(
             stderr_ln(str.concat("auru: makepkg failed for ", base))
             return rc
         }
+
+        // Record upstream git SHA for -git VCS packages
+        if is_vcs_pkg(nm) == 1 || is_vcs_pkg(base) == 1 {
+            let vdb = open_vcs_db(cfg)
+            if vdb.is_open() == 1 {
+                let _ = record_vcs_for_dir(vdb, nm, dir)
+                let _ = vdb.close()
+            }
+        }
         i += 1
     }
+    0
+}
+
+fn run_gendb(cfg: AuruConfig, use_color: i64) -> i64 with fs.Read, fs.Write, net.Connect, sys.Exec {
+    let foreign = pacman_foreign_packages(cfg)
+    var vcs_pkgs = StrVec.with_capacity(16)
+    var i: i64 = 0
+    while i < foreign.names.len() {
+        let nm = foreign.names.get(i)
+        if is_vcs_pkg(nm) == 1 { vcs_pkgs.push(nm) }
+        i += 1
+    }
+    let vdb = open_vcs_db(cfg)
+    if vdb.is_open() == 0 {
+        stderr_ln(str.concat("auru: failed to open VCS database: ", cfg.vcs_db))
+        return 1
+    }
+    if vcs_pkgs.len() == 0 {
+        stdout_ln(str.concat(c_blue(use_color, "::"), " No installed -git packages found; VCS database initialized."))
+        let _ = vdb.close()
+        return 0
+    }
+    stdout_ln(str.concat(c_blue(use_color, "::"), c_bold(use_color, str.concat(" Indexing ", str.concat(str.from_i64(vcs_pkgs.len()), " -git package(s) into VCS database...")))))
+    let info = aur_info_batch(cfg, vcs_pkgs)
+    var indexed: i64 = 0
+    i = 0
+    while i < vcs_pkgs.len() {
+        let nm = vcs_pkgs.get(i)
+        let idx = aur_find_name(info, nm)
+        let base = if idx >= 0 { info.bases.get(idx) } else { nm }
+        let dir = str.concat(cfg.clone_dir, str.concat("/", base))
+        var have_dir: i64 = if os.stat_kind(dir) == 2 { 1 } else { 0 }
+        if have_dir == 0 {
+            let st = clone_or_update_pkgbase(cfg, base, cfg.clone_dir)
+            if str.eq(st, "ERR") == 0 { have_dir = 1 }
+        }
+        if have_dir == 1 {
+            let rec = record_vcs_for_dir(vdb, nm, dir)
+            if rec > 0 {
+                indexed += 1
+                stdout_ln(str.concat("   ", str.concat(c_green(use_color, "tracked"), str.concat(" ", nm))))
+            }
+        }
+        i += 1
+    }
+    let _ = vdb.close()
+    stdout_ln(str.concat(c_blue(use_color, "::"), str.concat(" VCS database updated (", str.concat(str.from_i64(indexed), str.concat(" package(s) -> ", str.concat(cfg.vcs_db, ")"))))))
     0
 }
 
@@ -1226,28 +1621,32 @@ fn build_aur_json(list: AurPkgList, idxs: Vec[i64]) -> str {
     sb.finish()
 }
 
-fn print_aur_search_results(list: AurPkgList, idxs: Vec[i64], installed: StrVec, numbered: i64) {
+fn print_aur_search_results(list: AurPkgList, idxs: Vec[i64], installed: StrVec, numbered: i64, use_color: i64) {
     let total = idxs.len()
     var k: i64 = 0
     while k < total {
         let i = idxs[k]
         let nm = list.names.get(i)
-        var hdr = StringBuilder.with_capacity(160)
+        var hdr = StringBuilder.with_capacity(200)
         if numbered == 1 {
-            // In bottom-up mode, #1 is at the bottom (closest to prompt)
             let num = total - k
-            hdr.push_i64(num)
+            hdr.push_str(c_cyan(use_color, str.from_i64(num)))
             hdr.push_str(" ")
         }
-        hdr.push_str("aur/")
-        hdr.push_str(nm)
+        hdr.push_str(c_magenta(use_color, "aur/"))
+        hdr.push_str(c_bold(use_color, nm))
         hdr.push_str(" ")
-        hdr.push_str(list.versions.get(i))
-        hdr.push_str(" (+")
-        hdr.push_i64(list.votes[i])
-        hdr.push_str(")")
-        if list.out_of_date[i] > 0 { hdr.push_str(" [Out-of-date]") }
-        if strvec_contains(installed, nm) == 1 { hdr.push_str(" [Installed]") }
+        hdr.push_str(c_green(use_color, list.versions.get(i)))
+        hdr.push_str(" ")
+        hdr.push_str(c_yellow(use_color, str.concat("(+", str.concat(str.from_i64(list.votes[i]), ")"))))
+        if list.out_of_date[i] > 0 {
+            hdr.push_str(" ")
+            hdr.push_str(c_red(use_color, "[Out-of-date]"))
+        }
+        if strvec_contains(installed, nm) == 1 {
+            hdr.push_str(" ")
+            hdr.push_str(c_cyan(use_color, "[Installed]"))
+        }
         println(hdr.finish())
         if str.len(list.descs.get(i)) > 0 {
             println(str.concat("    ", list.descs.get(i)))
@@ -1256,23 +1655,23 @@ fn print_aur_search_results(list: AurPkgList, idxs: Vec[i64], installed: StrVec,
     }
 }
 
-fn print_aur_info(list: AurPkgList) {
+fn print_aur_info(list: AurPkgList, use_color: i64) {
     var i: i64 = 0
     while i < list.names.len() {
-        println("Repository      : aur")
-        println(str.concat("Name            : ", list.names.get(i)))
-        println(str.concat("Version         : ", list.versions.get(i)))
-        println(str.concat("Package Base    : ", list.bases.get(i)))
-        println(str.concat("Description     : ", list.descs.get(i)))
-        println(str.concat("URL             : ", list.urls.get(i)))
-        println(str.concat("Maintainer      : ", if str.len(list.maintainers.get(i)) > 0 { list.maintainers.get(i) } else { "(orphan)" }))
-        println(str.concat("Votes           : ", str.from_i64(list.votes[i])))
-        println(str.concat("Out-of-date     : ", if list.out_of_date[i] > 0 { "Yes" } else { "No" }))
+        println(str.concat(c_bold(use_color, "Repository      : "), c_magenta(use_color, "aur")))
+        println(str.concat(c_bold(use_color, "Name            : "), c_bold(use_color, list.names.get(i))))
+        println(str.concat(c_bold(use_color, "Version         : "), c_green(use_color, list.versions.get(i))))
+        println(str.concat(c_bold(use_color, "Package Base    : "), list.bases.get(i)))
+        println(str.concat(c_bold(use_color, "Description     : "), list.descs.get(i)))
+        println(str.concat(c_bold(use_color, "URL             : "), list.urls.get(i)))
+        println(str.concat(c_bold(use_color, "Maintainer      : "), if str.len(list.maintainers.get(i)) > 0 { list.maintainers.get(i) } else { "(orphan)" }))
+        println(str.concat(c_bold(use_color, "Votes           : "), c_yellow(use_color, str.from_i64(list.votes[i]))))
+        println(str.concat(c_bold(use_color, "Out-of-date     : "), if list.out_of_date[i] > 0 { c_red(use_color, "Yes") } else { "No" }))
         if str.len(list.depends.get(i)) > 0 {
-            println(str.concat("Depends On      : ", list.depends.get(i)))
+            println(str.concat(c_bold(use_color, "Depends On      : "), list.depends.get(i)))
         }
         if str.len(list.makedepends.get(i)) > 0 {
-            println(str.concat("Make Deps       : ", list.makedepends.get(i)))
+            println(str.concat(c_bold(use_color, "Make Deps       : "), list.makedepends.get(i)))
         }
         println("")
         i += 1
@@ -1285,7 +1684,7 @@ struct AurUpdateList {
     new_vers: StrVec
 }
 
-fn find_aur_updates(cfg: AuruConfig) -> AurUpdateList with net.Connect, sys.Exec {
+fn find_aur_updates(cfg: AuruConfig, check_devel: i64) -> AurUpdateList with fs.Read, fs.Write, net.Connect, sys.Exec {
     var u_names = StrVec.with_capacity(16)
     var u_old = StrVec.with_capacity(16)
     var u_new = StrVec.with_capacity(16)
@@ -1308,6 +1707,26 @@ fn find_aur_updates(cfg: AuruConfig) -> AurUpdateList with net.Connect, sys.Exec
             }
         }
         i += 1
+    }
+
+    // Check -git VCS packages against SQLite vcs.db when devel is enabled
+    if check_devel == 1 && os.stat_kind(cfg.vcs_db) == 1 {
+        let vdb = open_vcs_db(cfg)
+        if vdb.is_open() == 1 {
+            i = 0
+            while i < foreign.names.len() {
+                let nm = foreign.names.get(i)
+                if is_vcs_pkg(nm) == 1 && strvec_contains(u_names, nm) == 0 {
+                    if vcs_pkg_has_update(vdb, nm) == 1 {
+                        u_names.push(nm)
+                        u_old.push(foreign.versions.get(i))
+                        u_new.push("latest-git")
+                    }
+                }
+                i += 1
+            }
+            let _ = vdb.close()
+        }
     }
     AurUpdateList { names: u_names, old_vers: u_old, new_vers: u_new }
 }
@@ -1336,15 +1755,16 @@ fn print_help() {
     println("")
     println("Usage:")
     println("  auru                          Full system + AUR upgrade (alias for `auru -Syu`)")
-    println("  auru <term...>                Search AUR and interactively pick packages to install")
+    println("  auru <term...>                Search official repos + AUR and interactively install")
     println("  auru -S <pkg...>              Install official repo and/or AUR packages")
     println("  auru -Ss <term...>            Search official repos + AUR (--aur/-a or --repo to filter)")
     println("  auru -Si <pkg...>             Show package info from repos or AUR")
-    println("  auru -Syu                     Upgrade official repo packages then AUR packages")
-    println("  auru -Sua                     Upgrade AUR packages only")
-    println("  auru -Qua                     List outdated AUR packages (add --json for JSON)")
+    println("  auru -Syu                     Upgrade official repo packages then AUR (+ -git VCS) packages")
+    println("  auru -Sua                     Upgrade AUR (+ -git VCS) packages only")
+    println("  auru -Qua                     List outdated AUR (+ -git VCS) packages (add --json)")
     println("  auru -G <pkg...>              Clone AUR PKGBUILD repo(s) into current directory")
     println("  auru -Sc | -Scc               Clean pacman & auru clone cache")
+    println("  auru --gendb                  Index installed -git packages into SQLite VCS DB")
     println("  auru -R/-Q/-U/-F/-D/-T ...    Pass through directly to pacman (auto-sudo when needed)")
     println("  auru config [path]            Print starter config.toml or resolved config path")
     println("  auru completion <zsh|bash>    Print shell tab completion script")
@@ -1355,11 +1775,18 @@ fn print_help() {
     println("Options:")
     println("  -a, --aur                     Limit search/upgrade/info to AUR only")
     println("  --repo                        Limit search/upgrade/info to official repos only")
+    println("  --devel / --nodevel           Enable/disable -git VCS update checks (default: config)")
+    println("  --gendb                       Populate ~/.cache/auru/vcs.db for installed -git packages")
+    println("  --removemake / --noremovemake Remove makedepends after AUR build (makepkg -sri)")
+    println("  --asdeps / --asexplicit       Mark installed packages as dependency or explicit")
+    println("  --ignore <pkg[,pkg...]>       Ignore package upgrades (passed to pacman)")
+    println("  --overwrite <glob>            Overwrite conflicting files (passed to pacman)")
+    println("  --color <auto|always|never>   Control ANSI color output (default: auto)")
     println("  --noconfirm                   Skip interactive prompts")
     println("  --needed                      Do not reinstall up-to-date packages")
     println("  --skipreview                  Skip PKGBUILD diff/review before building")
     println("  --dry-run                     Resolve AUR deps & print build plan without building")
-    println("  --json                        Machine-readable JSON output (with -Ss, -Si, -Qua)")
+    println("  --json                        Machine-readable JSON output (with -Ss, -Si, -Qua, bare search)")
     println("  --config <path>               Config TOML path (default: ~/.config/auru/config.toml)")
 }
 
@@ -1367,14 +1794,18 @@ fn print_config_template() {
     println("# ~/.config/auru/config.toml — auru Arch Linux AUR helper configuration")
     println("aur_url = \"https://aur.archlinux.org\"")
     println("clone_dir = \"~/.cache/auru/clone\"")
+    println("vcs_db = \"~/.cache/auru/vcs.db\"")
     println("sudo_bin = \"sudo\"            # or \"doas\", or \"\" if running as root")
     println("pacman_bin = \"pacman\"")
     println("makepkg_bin = \"makepkg\"")
     println("pager = \"\"                   # empty = auto (bat -> less)")
     println("makepkg_flags = \"\"")
+    println("color = \"auto\"               # auto | always | never")
     println("skip_review = false")
     println("bottom_up = true")
     println("clean_after = false")
+    println("remove_make = false          # pass -r to makepkg to remove makedepends")
+    println("devel = true                 # check -git packages via SQLite VCS DB")
 }
 
 fn print_completion_shell(shell: str) {
@@ -1395,6 +1826,15 @@ fn print_completion_shell(shell: str) {
         println("    'completion:Print shell completion script'")
         println("    '--aur:Target AUR only'")
         println("    '--repo:Target official repos only'")
+        println("    '--devel:Check -git VCS packages for upstream commits'")
+        println("    '--nodevel:Disable -git VCS update checks'")
+        println("    '--gendb:Index installed -git packages into vcs.db'")
+        println("    '--removemake:Remove makedepends after AUR build'")
+        println("    '--asdeps:Install packages as dependencies'")
+        println("    '--asexplicit:Install packages as explicit'")
+        println("    '--ignore:Ignore package upgrades'")
+        println("    '--overwrite:Overwrite conflicting files'")
+        println("    '--color:Control ANSI color (auto|always|never)'")
         println("    '--noconfirm:Skip confirmation prompts'")
         println("    '--skipreview:Skip PKGBUILD review'")
         println("    '--needed:Skip up-to-date packages'")
@@ -1410,7 +1850,7 @@ fn print_completion_shell(shell: str) {
     } else if str.eq(shell, "bash") == 1 {
         println("_auru() {")
         println("  local cur=\"${COMP_WORDS[COMP_CWORD]}\"")
-        println("  COMPREPLY=( $(compgen -W \"-S -Ss -Si -Syu -Sua -Qua -G -Rns -Sc config completion --aur --repo --noconfirm --skipreview --needed --dry-run --json --skill --help --version\" -- \"$cur\") )")
+        println("  COMPREPLY=( $(compgen -W \"-S -Ss -Si -Syu -Sua -Qua -G -Rns -Sc config completion --aur --repo --devel --nodevel --gendb --removemake --noremovemake --asdeps --asexplicit --ignore --overwrite --color --noconfirm --skipreview --needed --dry-run --json --skill --help --version\" -- \"$cur\") )")
         println("}")
         println("complete -F _auru auru")
     } else {
@@ -1434,9 +1874,10 @@ fn print_skill_md() {
     println("|---|---|")
     println("| `auru -Ss <term> --aur --json` | Search AUR packages as structured JSON (`name`, `version`, `votes`, `out_of_date`). |")
     println("| `auru -Si <pkg...> --aur --json` | Fetch full AUR package metadata as JSON. |")
-    println("| `auru -Qua --json` | Check outdated AUR packages (`local_version` vs `remote_version`). |")
+    println("| `auru -Qua --json` | Check outdated AUR (+ `-git` VCS) packages (`local_version` vs `remote_version`). |")
+    println("| `auru --gendb` | Index currently installed `-git` packages into `~/.cache/auru/vcs.db`. |")
     println("| `auru -S <pkg...> --dry-run` | Resolve recursive AUR dependencies and print build order without building. |")
-    println("| `auru -S <pkg...> --noconfirm --skipreview` | Install repo/AUR packages non-interactively. |")
+    println("| `auru -S <pkg...> --noconfirm --skipreview` | Install repo/AUR packages non-interactively (add `--removemake`, `--asdeps`, `--asexplicit`). |")
     println("| `auru -Sua --noconfirm --skipreview` | Upgrade outdated AUR packages non-interactively. |")
     println("| `auru -Syu --noconfirm --skipreview` | Full system (`pacman -Syu`) + AUR upgrade. |")
     println("| `auru -G <pkg...>` | Clone AUR PKGBUILD repo(s) into the current directory for inspection. |")
@@ -1485,6 +1926,7 @@ fn flag_has_char(s: str, ch: i64) -> i64 {
 pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec, net.Connect {
     let argc = sys.argc()
     var cfg_flag = ""
+    var color_flag = ""
     var aur_only: i64 = 0
     var repo_only: i64 = 0
     var noconfirm: i64 = 0
@@ -1492,6 +1934,13 @@ pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec, net.Connect {
     var skip_review: i64 = 0
     var dry_run: i64 = 0
     var json_out: i64 = 0
+    var asdeps: i64 = 0
+    var asexplicit: i64 = 0
+    var remove_make_flag: i64 = 0 // 0=config default, 1=force on, -1=force off
+    var devel_flag: i64 = 0       // 0=config default, 1=force on, -1=force off
+    var gendb: i64 = 0
+    var ignore_pkgs = StrVec.with_capacity(4)
+    var overwrites = StrVec.with_capacity(4)
 
     // Operation mode: "", "S", "Ss", "Si", "Syu", "Sua", "Sc", "Qua", "Qu", "G", "PASSTHROUGH"
     var op = ""
@@ -1507,7 +1956,7 @@ pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec, net.Connect {
             print_help()
             return 0
         } else if str.eq(a, "--version") == 1 || str.eq(a, "-V") == 1 {
-            println("auru 0.1.0")
+            println("auru 0.2.0")
             return 0
         } else if str.eq(a, "--skill") == 1 {
             print_skill_md()
@@ -1517,6 +1966,45 @@ pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec, net.Connect {
             ai += 1
         } else if str.eq(a, "--repo") == 1 {
             repo_only = 1
+            ai += 1
+        } else if str.eq(a, "--devel") == 1 {
+            devel_flag = 1
+            ai += 1
+        } else if str.eq(a, "--nodevel") == 1 {
+            devel_flag = -1
+            ai += 1
+        } else if str.eq(a, "--gendb") == 1 {
+            gendb = 1
+            ai += 1
+        } else if str.eq(a, "--removemake") == 1 {
+            remove_make_flag = 1
+            ai += 1
+        } else if str.eq(a, "--noremovemake") == 1 {
+            remove_make_flag = -1
+            ai += 1
+        } else if str.eq(a, "--asdeps") == 1 {
+            asdeps = 1
+            raw_pacman_args.push(a)
+            ai += 1
+        } else if str.eq(a, "--asexplicit") == 1 {
+            asexplicit = 1
+            raw_pacman_args.push(a)
+            ai += 1
+        } else if str.eq(a, "--ignore") == 1 && ai + 1 < argc {
+            ignore_pkgs.push(sys.arg(ai + 1))
+            raw_pacman_args.push(a)
+            raw_pacman_args.push(sys.arg(ai + 1))
+            ai += 2
+        } else if str.eq(a, "--overwrite") == 1 && ai + 1 < argc {
+            overwrites.push(sys.arg(ai + 1))
+            raw_pacman_args.push(a)
+            raw_pacman_args.push(sys.arg(ai + 1))
+            ai += 2
+        } else if str.eq(a, "--color") == 1 && ai + 1 < argc {
+            color_flag = sys.arg(ai + 1)
+            ai += 2
+        } else if starts_with(a, "--color=") == 1 {
+            color_flag = str.slice(a, 8, str.len(a))
             ai += 1
         } else if str.eq(a, "--noconfirm") == 1 {
             noconfirm = 1
@@ -1541,6 +2029,9 @@ pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec, net.Connect {
         } else if str.eq(a, "-G") == 1 || str.eq(a, "--getpkgbuild") == 1 {
             op = "G"
             ai += 1
+        } else if str.eq(a, "-Y") == 1 {
+            // `paru -Y --gendb` compatibility
+            ai += 1
         } else if str.len(a) >= 2 && (str.byte_at(a, 0) & 255) == 45 && (str.byte_at(a, 1) & 255) != 45 {
             // Short combined pacman/paru flag like -S, -Ss, -Si, -Syu, -Sua, -Qua, -Rns, -Qi...
             let c1 = str.byte_at(a, 1) & 255
@@ -1552,7 +2043,6 @@ pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec, net.Connect {
                     op = "Si"
                 } else if flag_has_char(a, 99) == 1 {
                     op = "Sc"
-                    // Count 'c' occurrences
                     var ci: i64 = 1
                     while ci < str.len(a) {
                         if (str.byte_at(a, ci) & 255) == 99 { clean_level += 1 }
@@ -1597,12 +2087,12 @@ pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec, net.Connect {
     let home = os.getenv("HOME")
 
     // Subcommands that don't touch pacman/AUR
-    if str.len(op) == 0 && targets.len() >= 1 && str.eq(targets.get(0), "completion") == 1 {
+    if str.len(op) == 0 && gendb == 0 && targets.len() >= 1 && str.eq(targets.get(0), "completion") == 1 {
         let sh = if targets.len() >= 2 { targets.get(1) } else { "zsh" }
         print_completion_shell(sh)
         return 0
     }
-    if str.len(op) == 0 && targets.len() >= 1 && str.eq(targets.get(0), "config") == 1 {
+    if str.len(op) == 0 && gendb == 0 && targets.len() >= 1 && str.eq(targets.get(0), "config") == 1 {
         if targets.len() >= 2 && str.eq(targets.get(1), "path") == 1 {
             println(resolve_config_path(cfg_flag, home))
         } else {
@@ -1618,6 +2108,28 @@ pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec, net.Connect {
     }
     cfg = apply_env_overrides(cfg, home)
 
+    let eff_color_mode = if str.len(color_flag) > 0 { color_flag } else { cfg.color }
+    let use_color = resolve_use_color(eff_color_mode)
+    let check_devel = if devel_flag == 1 { 1 } else if devel_flag == -1 { 0 } else { cfg.devel }
+
+    let opts = InstallOpts {
+        noconfirm: noconfirm,
+        needed: needed,
+        skip_review: skip_review,
+        dry_run: dry_run,
+        asdeps: asdeps,
+        asexplicit: asexplicit,
+        remove_make: remove_make_flag,
+        ignore_pkgs: ignore_pkgs,
+        overwrites: overwrites,
+        use_color: use_color
+    }
+
+    // `auru --gendb` / `auru -Y --gendb`
+    if gendb == 1 {
+        return run_gendb(cfg, use_color)
+    }
+
     // Direct pacman passthrough (-R, -Q, -U, -F, -D, -T)
     if str.eq(op, "PASSTHROUGH") == 1 {
         return run_interactive(build_pacman_cmd(cfg, raw_pacman_args, passthrough_sudo))
@@ -1628,7 +2140,7 @@ pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec, net.Connect {
         op = if aur_only == 1 { "Sua" } else { "Syu" }
     }
 
-    // Bare `auru <term...>` => search AUR + interactive number-select install
+    // Bare `auru <term...>` => combined official repo + AUR search & numbered install
     if str.len(op) == 0 && targets.len() > 0 {
         var qsb = StringBuilder.with_capacity(64)
         var qi: i64 = 0
@@ -1638,27 +2150,156 @@ pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec, net.Connect {
             qi += 1
         }
         let query = qsb.finish()
-        let res = aur_search(cfg, query)
-        if res.names.len() == 0 {
-            stderr_ln(str.concat("auru: no AUR packages found matching: ", query))
+
+        let repo_res = if aur_only == 0 { pacman_search_repos(cfg, targets) } else { new_repo_pkg_list() }
+        let aur_res = if repo_only == 0 { aur_search(cfg, query) } else { new_aur_pkg_list() }
+        let aur_idxs = sorted_aur_indices(aur_res, cfg.bottom_up)
+        let installed = pacman_all_installed_names(cfg)
+
+        // Build unified display list
+        var u_is_aur: Vec[i64] = Vec.with_capacity(repo_res.names.len() + aur_idxs.len() + 2)
+        var u_repo = StrVec.with_capacity(repo_res.names.len() + aur_idxs.len() + 2)
+        var u_name = StrVec.with_capacity(repo_res.names.len() + aur_idxs.len() + 2)
+        var u_ver = StrVec.with_capacity(repo_res.names.len() + aur_idxs.len() + 2)
+        var u_desc = StrVec.with_capacity(repo_res.names.len() + aur_idxs.len() + 2)
+        var u_votes: Vec[i64] = Vec.with_capacity(repo_res.names.len() + aur_idxs.len() + 2)
+        var u_ood: Vec[i64] = Vec.with_capacity(repo_res.names.len() + aur_idxs.len() + 2)
+        var u_inst: Vec[i64] = Vec.with_capacity(repo_res.names.len() + aur_idxs.len() + 2)
+
+        if cfg.bottom_up == 1 {
+            // AUR ascending first, then official repos at bottom (closest to prompt)
+            var ak: i64 = 0
+            while ak < aur_idxs.len() {
+                let idx = aur_idxs[ak]
+                let nm = aur_res.names.get(idx)
+                u_is_aur.push(1)
+                u_repo.push("aur")
+                u_name.push(nm)
+                u_ver.push(aur_res.versions.get(idx))
+                u_desc.push(aur_res.descs.get(idx))
+                u_votes.push(aur_res.votes[idx])
+                u_ood.push(aur_res.out_of_date[idx])
+                u_inst.push(strvec_contains(installed, nm))
+                ak += 1
+            }
+            var rk: i64 = repo_res.names.len() - 1
+            while rk >= 0 {
+                u_is_aur.push(0)
+                u_repo.push(repo_res.repos.get(rk))
+                u_name.push(repo_res.names.get(rk))
+                u_ver.push(repo_res.versions.get(rk))
+                u_desc.push(repo_res.descs.get(rk))
+                u_votes.push(0)
+                u_ood.push(0)
+                u_inst.push(repo_res.installed[rk])
+                rk -= 1
+            }
+        } else {
+            var rk: i64 = 0
+            while rk < repo_res.names.len() {
+                u_is_aur.push(0)
+                u_repo.push(repo_res.repos.get(rk))
+                u_name.push(repo_res.names.get(rk))
+                u_ver.push(repo_res.versions.get(rk))
+                u_desc.push(repo_res.descs.get(rk))
+                u_votes.push(0)
+                u_ood.push(0)
+                u_inst.push(repo_res.installed[rk])
+                rk += 1
+            }
+            var ak: i64 = 0
+            while ak < aur_idxs.len() {
+                let idx = aur_idxs[ak]
+                let nm = aur_res.names.get(idx)
+                u_is_aur.push(1)
+                u_repo.push("aur")
+                u_name.push(nm)
+                u_ver.push(aur_res.versions.get(idx))
+                u_desc.push(aur_res.descs.get(idx))
+                u_votes.push(aur_res.votes[idx])
+                u_ood.push(aur_res.out_of_date[idx])
+                u_inst.push(strvec_contains(installed, nm))
+                ak += 1
+            }
+        }
+
+        let total = u_name.len()
+        if total == 0 {
+            stderr_ln(str.concat("auru: no packages found matching: ", query))
             return 1
         }
-        let idxs = sorted_aur_indices(res, cfg.bottom_up)
+
         if json_out == 1 {
-            println(build_aur_json(res, idxs))
+            var jsb = StringBuilder.with_capacity(2048)
+            jsb.push_str("[")
+            var ji: i64 = 0
+            while ji < total {
+                if ji > 0 { jsb.push_byte(44) }
+                jsb.push_str("{\"repo\":")
+                push_json_str(jsb, u_repo.get(ji))
+                jsb.push_str(",\"name\":")
+                push_json_str(jsb, u_name.get(ji))
+                jsb.push_str(",\"version\":")
+                push_json_str(jsb, u_ver.get(ji))
+                jsb.push_str(",\"description\":")
+                push_json_str(jsb, u_desc.get(ji))
+                jsb.push_str(",\"installed\":")
+                jsb.push_i64(u_inst[ji])
+                jsb.push_str(",\"votes\":")
+                jsb.push_i64(u_votes[ji])
+                jsb.push_byte(125)
+                ji += 1
+            }
+            jsb.push_str("]")
+            println(jsb.finish())
             return 0
         }
-        let installed = pacman_all_installed_names(cfg)
-        print_aur_search_results(res, idxs, installed, if os.isatty(0) == 1 { 1 } else { 0 })
+
+        let show_nums = if os.isatty(0) == 1 { 1 } else { 0 }
+        var k: i64 = 0
+        while k < total {
+            var hdr = StringBuilder.with_capacity(220)
+            if show_nums == 1 {
+                let num = if cfg.bottom_up == 1 { total - k } else { k + 1 }
+                hdr.push_str(c_cyan(use_color, str.from_i64(num)))
+                hdr.push_str(" ")
+            }
+            if u_is_aur[k] == 1 {
+                hdr.push_str(c_magenta(use_color, "aur/"))
+            } else {
+                hdr.push_str(c_blue(use_color, str.concat(u_repo.get(k), "/")))
+            }
+            hdr.push_str(c_bold(use_color, u_name.get(k)))
+            hdr.push_str(" ")
+            hdr.push_str(c_green(use_color, u_ver.get(k)))
+            if u_is_aur[k] == 1 {
+                hdr.push_str(" ")
+                hdr.push_str(c_yellow(use_color, str.concat("(+", str.concat(str.from_i64(u_votes[k]), ")"))))
+                if u_ood[k] > 0 {
+                    hdr.push_str(" ")
+                    hdr.push_str(c_red(use_color, "[Out-of-date]"))
+                }
+            }
+            if u_inst[k] == 1 {
+                hdr.push_str(" ")
+                hdr.push_str(c_cyan(use_color, "[Installed]"))
+            }
+            println(hdr.finish())
+            if str.len(u_desc.get(k)) > 0 {
+                println(str.concat("    ", u_desc.get(k)))
+            }
+            k += 1
+        }
         if os.isatty(0) == 0 { return 0 }
 
-        let _ = os.write_fd_str(1, ":: Packages to install (e.g. 1 2, empty to cancel): ")
+        let _ = os.write_fd_str(1, str.concat(c_blue(use_color, "::"), c_bold(use_color, " Packages to install (e.g. 1 2, empty to cancel): ")))
         let line = read_stdin_line()
         if str.len(line) == 0 { return 0 }
-        var picked = StrVec.with_capacity(8)
+
+        var picked_repo = StrVec.with_capacity(8)
+        var picked_aur = StrVec.with_capacity(8)
         let ln = str.len(line)
         var pos: i64 = 0
-        let total = idxs.len()
         while pos < ln {
             while pos < ln && ((str.byte_at(line, pos) & 255) == 32 || (str.byte_at(line, pos) & 255) == 44) { pos += 1 }
             if pos >= ln { break }
@@ -1666,14 +2307,24 @@ pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec, net.Connect {
             while end < ln && (str.byte_at(line, end) & 255) != 32 && (str.byte_at(line, end) & 255) != 44 { end += 1 }
             let num = parse_nonneg_i64(str.slice(line, pos, end))
             if num >= 1 && num <= total {
-                let k = total - num
-                let pkg = res.names.get(idxs[k])
-                if strvec_contains(picked, pkg) == 0 { picked.push(pkg) }
+                let idx = if cfg.bottom_up == 1 { total - num } else { num - 1 }
+                let pkg = u_name.get(idx)
+                if u_is_aur[idx] == 1 {
+                    if strvec_contains(picked_aur, pkg) == 0 { picked_aur.push(pkg) }
+                } else {
+                    if strvec_contains(picked_repo, pkg) == 0 { picked_repo.push(pkg) }
+                }
             }
             pos = end + 1
         }
-        if picked.len() == 0 { return 0 }
-        return install_aur_targets(cfg, picked, noconfirm, needed, skip_review, dry_run)
+        if picked_repo.len() > 0 {
+            let rc = install_repo_targets(cfg, picked_repo, opts)
+            if rc != 0 { return rc }
+        }
+        if picked_aur.len() > 0 {
+            return install_aur_targets(cfg, picked_aur, opts)
+        }
+        return 0
     }
 
     // `-Ss <term...>`
@@ -1683,7 +2334,8 @@ pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec, net.Connect {
             return 1
         }
         if aur_only == 0 && json_out == 0 {
-            var pargs = StrVec.with_capacity(targets.len() + 2)
+            var pargs = StrVec.with_capacity(targets.len() + 3)
+            pargs.push(str.concat("--color=", if use_color == 1 { "always" } else { "never" }))
             pargs.push("-Ss")
             var i: i64 = 0
             while i < targets.len() { pargs.push(targets.get(i)); i += 1 }
@@ -1704,7 +2356,7 @@ pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec, net.Connect {
                 return 0
             }
             let installed = pacman_all_installed_names(cfg)
-            print_aur_search_results(res, idxs, installed, 0)
+            print_aur_search_results(res, idxs, installed, 0, use_color)
         }
         return 0
     }
@@ -1730,7 +2382,8 @@ pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec, net.Connect {
             i += 1
         }
         if repo_targets.len() > 0 && json_out == 0 {
-            var pargs = StrVec.with_capacity(repo_targets.len() + 1)
+            var pargs = StrVec.with_capacity(repo_targets.len() + 2)
+            pargs.push(str.concat("--color=", if use_color == 1 { "always" } else { "never" }))
             pargs.push("-Si")
             var ri: i64 = 0
             while ri < repo_targets.len() { pargs.push(repo_targets.get(ri)); ri += 1 }
@@ -1748,7 +2401,7 @@ pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec, net.Connect {
                 while k < info.names.len() { idxs.push(k); k += 1 }
                 println(build_aur_json(info, idxs))
             } else {
-                print_aur_info(info)
+                print_aur_info(info, use_color)
             }
         }
         return 0
@@ -1762,14 +2415,14 @@ pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec, net.Connect {
             let _ = run_interactive(build_pacman_cmd(cfg, pargs, 0))
         }
         if repo_only == 0 {
-            let upd = find_aur_updates(cfg)
+            let upd = find_aur_updates(cfg, check_devel)
             if json_out == 1 {
                 println(build_updates_json(upd))
                 return 0
             }
             var i: i64 = 0
             while i < upd.names.len() {
-                println(str.concat(upd.names.get(i), str.concat(" ", str.concat(upd.old_vers.get(i), str.concat(" -> ", upd.new_vers.get(i))))))
+                println(str.concat(c_bold(use_color, upd.names.get(i)), str.concat(" ", str.concat(c_red(use_color, upd.old_vers.get(i)), str.concat(" -> ", c_green(use_color, upd.new_vers.get(i)))))))
                 i += 1
             }
         }
@@ -1795,7 +2448,7 @@ pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec, net.Connect {
                 stderr_ln(str.concat("auru: failed to fetch PKGBUILD for ", base))
                 failed += 1
             } else {
-                println(str.concat("Fetched PKGBUILD: ", str.concat(cwd, str.concat("/", base))))
+                stdout_ln(str.concat(c_green(use_color, "Fetched PKGBUILD: "), str.concat(cwd, str.concat("/", base))))
             }
             i += 1
         }
@@ -1812,7 +2465,7 @@ pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec, net.Connect {
         }
         if repo_only == 0 && os.stat_kind(cfg.clone_dir) == 2 {
             let _ = run_interactive(str.concat("rm -rf ", shell_quote(cfg.clone_dir)))
-            println(str.concat(":: Cleaned auru clone cache: ", cfg.clone_dir))
+            stdout_ln(str.concat(c_blue(use_color, "::"), str.concat(" Cleaned auru clone cache: ", cfg.clone_dir)))
         }
         return 0
     }
@@ -1820,27 +2473,26 @@ pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec, net.Connect {
     // `-Syu` / `-Sua`
     if str.eq(op, "Syu") == 1 || str.eq(op, "Sua") == 1 {
         if str.eq(op, "Syu") == 1 && aur_only == 0 {
-            var pargs = StrVec.with_capacity(4)
+            var pargs = StrVec.with_capacity(8)
             pargs.push("-Syu")
-            if noconfirm == 1 { pargs.push("--noconfirm") }
-            if needed == 1 { pargs.push("--needed") }
+            append_common_pacman_opts(pargs, opts)
             let rc = run_interactive(build_pacman_cmd(cfg, pargs, 1))
             if rc != 0 { return rc }
         }
         if repo_only == 0 {
-            stdout_ln(":: Searching AUR for updates...")
-            let upd = find_aur_updates(cfg)
+            stdout_ln(str.concat(c_blue(use_color, "::"), c_bold(use_color, " Searching AUR for updates...")))
+            let upd = find_aur_updates(cfg, check_devel)
             if upd.names.len() == 0 {
                 stdout_ln(" there is nothing to do")
                 return 0
             }
-            stdout_ln(str.concat(":: AUR updates (", str.concat(str.from_i64(upd.names.len()), "):")))
+            stdout_ln(str.concat(c_blue(use_color, "::"), c_bold(use_color, str.concat(" AUR updates (", str.concat(str.from_i64(upd.names.len()), "):")))))
             var i: i64 = 0
             while i < upd.names.len() {
-                stdout_ln(str.concat("   ", str.concat(upd.names.get(i), str.concat("  ", str.concat(upd.old_vers.get(i), str.concat(" -> ", upd.new_vers.get(i)))))))
+                stdout_ln(str.concat("   ", str.concat(c_bold(use_color, upd.names.get(i)), str.concat("  ", str.concat(c_red(use_color, upd.old_vers.get(i)), str.concat(" -> ", c_green(use_color, upd.new_vers.get(i))))))))
                 i += 1
             }
-            return install_aur_targets(cfg, upd.names, noconfirm, needed, skip_review, dry_run)
+            return install_aur_targets(cfg, upd.names, opts)
         }
         return 0
     }
@@ -1867,22 +2519,12 @@ pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec, net.Connect {
         }
 
         if repo_pkgs.len() > 0 {
-            var pargs = StrVec.with_capacity(repo_pkgs.len() + 3)
-            pargs.push("-S")
-            if noconfirm == 1 { pargs.push("--noconfirm") }
-            if needed == 1 { pargs.push("--needed") }
-            var ri: i64 = 0
-            while ri < repo_pkgs.len() { pargs.push(repo_pkgs.get(ri)); ri += 1 }
-            if dry_run == 1 {
-                println(str.concat("DRY-RUN: ", build_pacman_cmd(cfg, pargs, 1)))
-            } else {
-                let rc = run_interactive(build_pacman_cmd(cfg, pargs, 1))
-                if rc != 0 { return rc }
-            }
+            let rc = install_repo_targets(cfg, repo_pkgs, opts)
+            if rc != 0 { return rc }
         }
 
         if aur_pkgs.len() > 0 {
-            return install_aur_targets(cfg, aur_pkgs, noconfirm, needed, skip_review, dry_run)
+            return install_aur_targets(cfg, aur_pkgs, opts)
         }
         return 0
     }
@@ -1914,15 +2556,61 @@ test "dep_stripping_and_toml_config" {
     assert str.eq(strip_dep_version("bat: syntax highlighting"), "bat") == 1
     assert str.eq(strip_dep_version("libalpm.so"), "libalpm.so") == 1
 
-    let sample = "aur_url = \"https://aur.example.org\"\nclone_dir = \"~/.cache/my-auru\"\nsudo_bin = \"doas\"\nskip_review = true\nbottom_up = false\nclean_after = true\nmakepkg_flags = \"--skippgpcheck\"\n"
+    let sample = "aur_url = \"https://aur.example.org\"\nclone_dir = \"~/.cache/my-auru\"\nvcs_db = \"~/.cache/my-vcs.db\"\nsudo_bin = \"doas\"\ncolor = \"always\"\nskip_review = true\nbottom_up = false\nclean_after = true\nremove_make = true\ndevel = false\nmakepkg_flags = \"--skippgpcheck\"\n"
     let cfg = parse_toml_config(sample, "/home/arch")
     assert str.eq(cfg.aur_url, "https://aur.example.org") == 1
     assert str.eq(cfg.clone_dir, "/home/arch/.cache/my-auru") == 1
+    assert str.eq(cfg.vcs_db, "/home/arch/.cache/my-vcs.db") == 1
     assert str.eq(cfg.sudo_bin, "doas") == 1
+    assert str.eq(cfg.color, "always") == 1
     assert cfg.skip_review == 1
     assert cfg.bottom_up == 0
     assert cfg.clean_after == 1
+    assert cfg.remove_make == 1
+    assert cfg.devel == 0
     assert str.eq(cfg.makepkg_flags, "--skippgpcheck") == 1
+}
+
+test "pacman_ss_parser_and_ansi_colors" {
+    let raw = "extra/pfetch-rs 3.1.1-1 [installed]\n    A rewrite of pfetch in Rust\ncore/git 2.48.1-1\n    the fast distributed version control system\n"
+    let r = parse_pacman_ss_output(raw)
+    assert r.names.len() == 2
+    assert str.eq(r.repos.get(0), "extra") == 1
+    assert str.eq(r.names.get(0), "pfetch-rs") == 1
+    assert str.eq(r.versions.get(0), "3.1.1-1") == 1
+    assert r.installed[0] == 1
+    assert str.contains(r.descs.get(0), "Rust") == 1
+    assert str.eq(r.repos.get(1), "core") == 1
+    assert str.eq(r.names.get(1), "git") == 1
+    assert r.installed[1] == 0
+
+    let plain = c_green(0, "1.0")
+    assert str.eq(plain, "1.0") == 1
+    let colored = c_green(1, "1.0")
+    assert (str.byte_at(colored, 0) & 255) == 27
+    assert str.contains(colored, "1.0") == 1
+}
+
+test "vcs_srcinfo_parser_and_sqlite_db" {
+    assert is_vcs_pkg("paru-git") == 1
+    assert is_vcs_pkg("paru-bin") == 0
+
+    let srcinfo = "\tsource = mypkg::git+https://github.com/example/mypkg.git#branch=main\n\tsource = pinned::git+https://github.com/example/pinned.git#tag=v1.0\n\tsource = git+https://github.com/example/headonly.git\n"
+    var urls = StrVec.with_capacity(4)
+    var branches = StrVec.with_capacity(4)
+    extract_git_urls_from_text(srcinfo, urls, branches)
+    assert urls.len() == 2
+    assert str.eq(urls.get(0), "https://github.com/example/mypkg.git") == 1
+    assert str.eq(branches.get(0), "main") == 1
+    assert str.eq(urls.get(1), "https://github.com/example/headonly.git") == 1
+    assert str.len(branches.get(1)) == 0
+
+    let db = sqlite.connect(":memory:")
+    assert db.is_open() == 1
+    assert init_vcs_db(db) == 0
+    vcs_upsert(db, "mypkg-git", "https://github.com/example/mypkg.git", "main", "0123456789abcdef0123456789abcdef01234567", 1000)
+    assert db.query_i64("SELECT COUNT(*) FROM vcs_sources;", 0) == 1
+    assert db.close() == 0
 }
 
 test "aur_rpc_v5_json_parser" {

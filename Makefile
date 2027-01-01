@@ -1,5 +1,5 @@
 ICHOR_VERSION ?= 0.24.0
-VERSION ?= 0.1.0
+VERSION ?= 0.2.0
 ICHOR := ./bin/ichor
 
 UNAME_S := $(shell uname -s)
