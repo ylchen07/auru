@@ -1,6 +1,6 @@
 # `auru` — Zero-LLVM Arch Linux AUR Helper & Pacman Wrapper
 
-A fast, lightweight alternative to [`paru`](https://github.com/morganamilo/paru) written in 100% pure [Ichor](https://ichorlang.org/) (`v0.24.0`).
+A fast, lightweight alternative to [`paru`](https://github.com/morganamilo/paru) written in 100% pure [Ichor](https://ichorlang.org/) (`v0.31.0`).
 
 Compiles from source in **<100 ms** with zero Rust, zero Cargo, zero LLVM, and zero `libalpm` compile-time headers — producing a ~200 KB standalone native binary for Linux x86-64 and ARM64.
 
