@@ -31,7 +31,7 @@ Download a prebuilt Linux binary from [GitHub Releases](https://github.com/ylche
 
 ```sh
 # Example for Arch Linux x86-64:
-curl -fsSL https://github.com/ylchen07/auru/releases/latest/download/auru-0.2.0-linux-x64 -o ~/.local/bin/auru
+curl -fsSL https://github.com/ylchen07/auru/releases/latest/download/auru-0.2.1-linux-x64 -o ~/.local/bin/auru
 chmod +x ~/.local/bin/auru
 ```
 
